@@ -1464,6 +1464,11 @@ def get_new_expanded_mm_items(original_mm_items):
     return expanded_mm_items
 
 
+def _tensor_byte_view(tensor: torch.Tensor) -> memoryview:
+    """Return a flat uint8 memoryview over a contiguous CPU tensor without invoking torch copy ops."""
+    return memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
+
+
 class ShmPointerMMData:
     """
     Wraps a tensor to be sent via a shared memory handle.
@@ -1494,16 +1499,24 @@ class ShmPointerMMData:
             else:
                 self._create_posix_segment(tensor, nbytes)
             return
+        if nbytes <= 0:
+            raise ValueError("Shared memory features must not be empty")
         shm = shared_memory.SharedMemory(
             create=True, size=nbytes, name=make_shm_name("mm")
         )
+        source = None
         try:
-            dst = torch.frombuffer(shm.buf, dtype=torch.uint8)
-            dst.copy_(tensor.view(torch.uint8).reshape(-1))
+            source = _tensor_byte_view(tensor)
+            shm.buf[:nbytes] = source
         except BaseException:
+            if source is not None:
+                source.release()
+                source = None
             shm.close()
             shm.unlink()
             raise
+        if source is not None:
+            source.release()
         self.shm_name = shm.name
         shm.close()
 
@@ -1517,7 +1530,7 @@ class ShmPointerMMData:
             name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600
         )
         mapping = None
-        dst = None
+        source = None
         registered = False
         try:
             resource_tracker.register(name, "shared_memory")
@@ -1530,14 +1543,22 @@ class ShmPointerMMData:
                 # front turns exhaustion into a catchable OSError (ENOSPC).
                 os.posix_fallocate(fd, 0, nbytes)
             mapping = mmap.mmap(fd, nbytes)
-            dst = torch.frombuffer(mapping, dtype=torch.uint8)
-            dst.copy_(tensor.view(torch.uint8).reshape(-1))
-            dst = None
+            # Use a single-threaded C memcpy via memoryview instead of
+            # torch.frombuffer(...).copy_(...), which wakes PyTorch's OpenMP
+            # thread pool and causes severe libgomp barrier spin on many-core
+            # hosts during concurrent multimodal requests.
+            source = _tensor_byte_view(tensor)
+            mapping[:nbytes] = source
+            source.release()
+            source = None
             mapping.close()
             mapping = None
             os.close(fd)
             fd = -1
         except BaseException:
+            if source is not None:
+                source.release()
+                source = None
             try:
                 shared_memory._posixshmem.shm_unlink(name)
             except FileNotFoundError:
@@ -1546,7 +1567,8 @@ class ShmPointerMMData:
                 resource_tracker.unregister(name, "shared_memory")
             raise
         finally:
-            dst = None
+            if source is not None:
+                source.release()
             if mapping is not None:
                 try:
                     mapping.close()
@@ -1571,11 +1593,12 @@ class ShmPointerMMData:
         fd = shared_memory._posixshmem.shm_open(
             name, os.O_CREAT | os.O_EXCL | os.O_RDWR, mode=0o600
         )
+        source = None
         registered = False
         try:
             resource_tracker.register(name, "shared_memory")
             registered = True
-            source = memoryview(tensor.detach().reshape(-1).view(torch.uint8).numpy())
+            source = _tensor_byte_view(tensor)
             offset = 0
             while offset < nbytes:
                 written = os.pwrite(fd, source[offset:], offset)
@@ -1591,6 +1614,8 @@ class ShmPointerMMData:
                 resource_tracker.unregister(name, "shared_memory")
             raise
         finally:
+            if source is not None:
+                source.release()
             os.close(fd)
 
     def __getstate__(self):

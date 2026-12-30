@@ -2694,5 +2694,105 @@ async def test_stream_closed_while_waiting_for_budget_skips_dispatch(reuse_rid):
             assert not manager.rid_to_state[req.rid].dispatched
 
 
+def test_create_posix_segment_avoids_torch_copy_and_roundtrips_dtypes():
+    """Default POSIX SHM write must copy via memoryview (no OpenMP torch copy_)
+    and preserve exact bytes across dtypes, 0-D scalars, and non-contiguous views."""
+    if not mm_utils.shared_memory._USE_POSIX:
+        pytest.skip("POSIX shared memory is required")
+
+    contiguous_cases = [
+        torch.tensor([1, 2, 255, 0], dtype=torch.uint8),
+        torch.tensor([1.0, -2.5, 3.25], dtype=torch.float32, requires_grad=True),
+        torch.tensor([0.5, -1.25, 4.0], dtype=torch.float16),
+        torch.tensor([1.0, -2.5, 3.25], dtype=torch.bfloat16, requires_grad=True),
+        torch.tensor(3.5, dtype=torch.float32),
+    ]
+    for tensor in contiguous_cases:
+        with patch.object(
+            mm_utils.torch,
+            "frombuffer",
+            side_effect=AssertionError("SHM write must not call torch.frombuffer"),
+        ), patch.object(
+            torch.Tensor,
+            "copy_",
+            side_effect=AssertionError("SHM write must not call torch.Tensor.copy_"),
+        ):
+            pointer = ShmPointerMMData(tensor, use_pwrite=False)
+        try:
+            restored = pickle.loads(pickle.dumps(pointer)).materialize()
+            assert restored.shape == tensor.shape
+            assert restored.dtype == tensor.dtype
+            assert torch.equal(restored, tensor.detach())
+        finally:
+            pointer.close_and_unlink()
+
+    non_contig = torch.arange(24, dtype=torch.uint8).reshape(4, 6)[:, ::2]
+    assert not non_contig.is_contiguous()
+    pointer = ShmPointerMMData(non_contig, use_pwrite=False)
+    try:
+        restored = pickle.loads(pickle.dumps(pointer)).materialize()
+        assert torch.equal(restored, non_contig)
+    finally:
+        pointer.close_and_unlink()
+
+    with pytest.raises(ValueError, match="must not be empty"):
+        ShmPointerMMData(torch.empty(0, dtype=torch.uint8), use_pwrite=False)
+
+
+def test_non_posix_shm_write_avoids_torch_copy_and_cleans_up_on_error():
+    """Non-POSIX fallback must also copy without torch.frombuffer/copy_ and clean up on errors."""
+    created = []
+
+    class _FakeShm:
+        def __init__(self, *, create, size, name, fail_write=False):
+            self.name = name
+            self.closed = False
+            self.unlinked = False
+            self._raw = bytearray(size)
+            self.buf = memoryview(self._raw)
+            if fail_write:
+                self.buf = None
+            created.append(self)
+
+        def close(self):
+            if self.buf is not None:
+                self.buf.release()
+                self.buf = None
+            self.closed = True
+
+        def unlink(self):
+            self.unlinked = True
+
+    bf16 = torch.tensor([1.0, -2.5, 3.25], dtype=torch.bfloat16)
+    with (
+        patch.object(mm_utils.shared_memory, "_USE_POSIX", False),
+        patch.object(mm_utils.shared_memory, "SharedMemory", side_effect=_FakeShm),
+        patch.object(
+            mm_utils.torch,
+            "frombuffer",
+            side_effect=AssertionError("non-POSIX SHM write must not call torch.frombuffer"),
+        ),
+    ):
+        pointer = ShmPointerMMData(bf16, use_pwrite=False)
+        assert pointer.shm_name == created[-1].name
+        assert created[-1].closed and not created[-1].unlinked
+        assert bytes(created[-1]._raw) == bf16.view(torch.uint8).numpy().tobytes()
+
+        with pytest.raises(ValueError, match="must not be empty"):
+            ShmPointerMMData(torch.empty(0, dtype=torch.uint8), use_pwrite=False)
+
+    with (
+        patch.object(mm_utils.shared_memory, "_USE_POSIX", False),
+        patch.object(
+            mm_utils.shared_memory,
+            "SharedMemory",
+            side_effect=lambda **kw: _FakeShm(**kw, fail_write=True),
+        ),
+        pytest.raises(TypeError),
+    ):
+        ShmPointerMMData(bf16, use_pwrite=False)
+    assert created[-1].closed and created[-1].unlinked
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
